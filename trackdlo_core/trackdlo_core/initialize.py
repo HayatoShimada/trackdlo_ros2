@@ -16,7 +16,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.parameter import Parameter
-from rclpy.qos import QoSProfile, DurabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, HistoryPolicy
 from scipy import interpolate
 from sensor_msgs.msg import CameraInfo
 from sensor_msgs.msg import Image
@@ -98,10 +98,13 @@ class InitTrackerNode(Node):
                 'External mask mode enabled. '
                 'Subscribing to /trackdlo/segmentation_mask')
 
-        # Camera info subscriber (destroyed after first message)
+        # camera_info は realsense2_camera が RELIABLE+VOLATILE で配信する。
+        # TRANSIENT_LOCAL で購読すると互換性なしになるため RELIABLE のみ指定する。
         camera_info_qos = QoSProfile(
             depth=1,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            durability=DurabilityPolicy.VOLATILE)
         self.camera_info_sub = self.create_subscription(
             CameraInfo, camera_info_topic,
             self.camera_info_callback, camera_info_qos)
@@ -131,11 +134,19 @@ class InitTrackerNode(Node):
         self.results_pub = self.create_publisher(
             MarkerArray, '/trackdlo/init_nodes_markers', 10)
 
+        # realsense2_camera は画像を BEST_EFFORT で配信するため合わせる。
+        # デフォルト(RELIABLE)のままだと QoS 不一致で画像が届かない。
+        image_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            durability=DurabilityPolicy.VOLATILE)
+
         # Message filter subscribers for synchronized rgb + depth
         self.rgb_sub = message_filters.Subscriber(
-            self, Image, rgb_topic)
+            self, Image, rgb_topic, qos_profile=image_qos)
         self.depth_sub = message_filters.Subscriber(
-            self, Image, depth_topic)
+            self, Image, depth_topic, qos_profile=image_qos)
 
         self.ts = message_filters.ApproximateTimeSynchronizer(
             [self.rgb_sub, self.depth_sub], 10, 0.1)
