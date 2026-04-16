@@ -14,6 +14,7 @@ from abc import abstractmethod
 import numpy as np
 from cv_bridge import CvBridge
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 
 
@@ -34,8 +35,16 @@ class SegmentationNodeBase(Node):
         self.mask_pub = self.create_publisher(
             Image, '/trackdlo/segmentation_mask', 1
         )
+
+        # realsense2_camera は画像を BEST_EFFORT で配信する。
+        # デフォルト (RELIABLE) のままだと QoS 不一致で画像が届かない。
+        image_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            durability=DurabilityPolicy.VOLATILE)
         self.image_sub = self.create_subscription(
-            Image, rgb_topic, self._on_image, 1
+            Image, rgb_topic, self._on_image, image_qos
         )
 
     def _on_image(self, msg: Image):

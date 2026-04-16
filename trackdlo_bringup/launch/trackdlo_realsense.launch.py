@@ -33,10 +33,10 @@ def _launch_setup(context, *args, **kwargs):
     color_profile = LaunchConfiguration('color_profile').perform(context)
     depth_profile = LaunchConfiguration('depth_profile').perform(context)
     serial_no = LaunchConfiguration('serial_no').perform(context)
-    segmentation_mode = LaunchConfiguration('segmentation_mode').perform(context)
 
-    # SAM2 は external mask モードとして trackdlo_node に伝える
-    trackdlo_seg_mode = 'external' if segmentation_mode == 'sam2' else segmentation_mode
+    # trackdlo_node は常に external モードで動作する。
+    # マスクの生成は hsv_segmentation / sam2_segmentation ノードが担い、
+    # /trackdlo/segmentation_mask トピック経由で渡す。
 
     return [
         # ------------------------------------------------------------------
@@ -59,29 +59,52 @@ def _launch_setup(context, *args, **kwargs):
                 'temporal_filter.enable': 'true',
                 # 複数台接続時はシリアル番号で指定（空文字列 = 自動選択）
                 'serial_no': serial_no,
+                # camera_namespace='' にすることでトピックが /camera/* になる。
+                # デフォルト camera_namespace=camera, camera_name=camera だと
+                # /camera/camera/* という二重パスになってしまう。
+                'camera_namespace': '',
+                'camera_name': 'camera',
             }.items(),
         ),
 
         # ------------------------------------------------------------------
         # TrackDLO C++ tracking node
+        # マスク生成は hsv_segmentation / sam2_segmentation に委譲するため
+        # segmentation_mode は常に external。
         # ------------------------------------------------------------------
         Node(
             package='trackdlo_core',
             executable='trackdlo',
             name='trackdlo',
             output='screen',
-            parameters=[params_file, {'segmentation_mode': trackdlo_seg_mode}],
+            parameters=[params_file, {'segmentation_mode': 'external'}],
         ),
 
         # ------------------------------------------------------------------
         # Python initialization node
+        # hsv_segmentation が /trackdlo/segmentation_mask を配信するため
+        # use_external_mask=True で同じマスクを使用する。
         # ------------------------------------------------------------------
         Node(
             package='trackdlo_core',
             executable='init_tracker',
             name='init_tracker',
             output='screen',
-            parameters=[params_file],
+            parameters=[params_file, {'use_external_mask': True}],
+        ),
+
+        # ------------------------------------------------------------------
+        # HSV Segmentation (segmentation_mode:=internal のときのみ起動)
+        # /camera/color/image_raw を受け取り /trackdlo/segmentation_mask を配信
+        # GUI は不要なので enable_gui=False で上書き（YAML デフォルト true を無効化）
+        # ------------------------------------------------------------------
+        Node(
+            package='trackdlo_segmentation',
+            executable='hsv_segmentation',
+            name='hsv_segmentation',
+            output='screen',
+            parameters=[params_file, {'enable_gui': False}],
+            condition=LaunchConfigurationEquals('segmentation_mode', 'internal'),
         ),
 
         # ------------------------------------------------------------------

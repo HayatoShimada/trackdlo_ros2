@@ -144,9 +144,11 @@ public:
       }
     }
 
-    // segmentation_mode == "internal" のとき、HSV マスクをこのノード内部で計算して
-    // pipeline_manager に渡す。そのため pipeline_use_external を true にする。
-    bool pipeline_use_external = use_external_mask_ || (segmentation_mode_ == "internal");
+    // マスクは常に set_external_mask() 経由で pipeline_manager に渡す。
+    // "internal" → on_sync_frames() 内で HSV 処理して渡す。
+    // "external"/"sam2" → トピック購読コールバックで渡す。
+    // どのモードでも ImagePreprocessor は external_mask_ を使うため true 固定。
+    bool pipeline_use_external = true;
 
     pipeline_manager_ = std::make_unique<trackdlo_core::PipelineManager>(
       pipeline_use_external,
@@ -217,7 +219,7 @@ public:
       "/mask_with_occlusion", 1,
       std::bind(&TrackDLONode::update_opencv_mask, this, std::placeholders::_1));
 
-    if (use_external_mask_ && segmentation_mode_ != "internal") {
+    if (segmentation_mode_ != "internal") {
       external_mask_sub_ = it.subscribe(
         "/trackdlo/segmentation_mask", 1,
         std::bind(&TrackDLONode::update_external_mask, this, std::placeholders::_1));
@@ -783,7 +785,7 @@ private:
     frames_ = 0;
 
     // Recreate pipeline manager (camera keeps running)
-    bool pipeline_use_external = use_external_mask_ || (segmentation_mode_ == "internal");
+    bool pipeline_use_external = true;
     pipeline_manager_ = std::make_unique<trackdlo_core::PipelineManager>(
       pipeline_use_external,
       multi_color_dlo_, hsv_lower_,
