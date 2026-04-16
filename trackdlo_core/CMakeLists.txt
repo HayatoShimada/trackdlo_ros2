@@ -37,7 +37,6 @@ find_package(ament_index_cpp REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(Eigen3 3.3 REQUIRED NO_MODULE)
 find_package(PCL 1.12 REQUIRED COMPONENTS common io filters)
-find_package(realsense2 REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(trackdlo_msgs REQUIRED)
 
@@ -84,7 +83,7 @@ ament_target_dependencies(trackdlo_core
 
 # Main tracking node
 add_executable(trackdlo src/trackdlo_node.cpp)
-target_link_libraries(trackdlo trackdlo_core ${realsense2_LIBRARY})
+target_link_libraries(trackdlo trackdlo_core)
 ament_target_dependencies(trackdlo
   rclcpp
   sensor_msgs

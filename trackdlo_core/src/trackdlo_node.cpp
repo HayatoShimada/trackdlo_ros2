@@ -5,10 +5,9 @@
 // https://developers.google.com/open-source/licenses/bsd
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
-#include <thread>
 
-#include <librealsense2/rs.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <trackdlo_msgs/msg/tracking_status.hpp>
 
@@ -21,6 +20,10 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <image_transport/image_transport.hpp>
+// message_filters は RGB + Depth を時刻でペアリングするために使う
+#include <message_filters/subscriber.h>
+#include <message_filters/sync_policies/approximate_time.h>
+#include <message_filters/synchronizer.h>
 #if __has_include(<cv_bridge/cv_bridge.hpp>)
 #include <cv_bridge/cv_bridge.hpp>
 #else
@@ -43,6 +46,8 @@ public:
     received_init_nodes_(false),
     received_proj_matrix_(false),
     proj_matrix_(3, 4),
+    fps_frame_count_(0),
+    last_fps_time_(std::chrono::high_resolution_clock::now()),
     algo_total_(0.0),
     pub_data_total_(0.0),
     frames_(0)
@@ -75,11 +80,12 @@ public:
     this->declare_parameter<std::string>("hsv_threshold_lower_limit", "90 90 30");
     this->declare_parameter<bool>("use_external_mask", false);
 
-    // --- Camera parameters (librealsense2 direct capture) ---
-    this->declare_parameter<int>("camera_width", 424);
-    this->declare_parameter<int>("camera_height", 240);
-    this->declare_parameter<int>("camera_fps", 30);
-    this->declare_parameter<std::string>("camera_serial_no", "");
+    // --- Camera topic parameters (subscribe to realsense2_camera topics) ---
+    // realsense2_camera が配信するトピック名。YAML の trackdlo: セクションと一致させる。
+    this->declare_parameter<std::string>("rgb_topic", "/camera/color/image_raw");
+    this->declare_parameter<std::string>("depth_topic", "/camera/aligned_depth_to_color/image_raw");
+    this->declare_parameter<std::string>(
+      "camera_info_topic", "/camera/aligned_depth_to_color/camera_info");
     this->declare_parameter<std::string>("segmentation_mode", "internal");
 
     beta_ = this->get_parameter("beta").as_double();
@@ -101,10 +107,9 @@ public:
     result_frame_id_ = this->get_parameter("result_frame_id").as_string();
     use_external_mask_ = this->get_parameter("use_external_mask").as_bool();
 
-    camera_width_ = this->get_parameter("camera_width").as_int();
-    camera_height_ = this->get_parameter("camera_height").as_int();
-    camera_fps_ = this->get_parameter("camera_fps").as_int();
-    camera_serial_no_ = this->get_parameter("camera_serial_no").as_string();
+    rgb_topic_ = this->get_parameter("rgb_topic").as_string();
+    depth_topic_ = this->get_parameter("depth_topic").as_string();
+    camera_info_topic_ = this->get_parameter("camera_info_topic").as_string();
     segmentation_mode_ = this->get_parameter("segmentation_mode").as_string();
 
     // Parse HSV thresholds
@@ -139,9 +144,8 @@ public:
       }
     }
 
-    // When segmentation_mode is "internal", we provide the mask externally
-    // (from our own HSV computation), so use_external_mask should be true
-    // for the pipeline manager.
+    // segmentation_mode == "internal" のとき、HSV マスクをこのノード内部で計算して
+    // pipeline_manager に渡す。そのため pipeline_use_external を true にする。
     bool pipeline_use_external = use_external_mask_ || (segmentation_mode_ == "internal");
 
     pipeline_manager_ = std::make_unique<trackdlo_core::PipelineManager>(
@@ -203,11 +207,6 @@ public:
       });
   }
 
-  ~TrackDLONode()
-  {
-    stop_camera();
-  }
-
   void init()
   {
     int pub_queue_size = 1;
@@ -231,12 +230,7 @@ public:
       "/trackdlo/init_nodes", 1,
       std::bind(&TrackDLONode::update_init_nodes, this, std::placeholders::_1));
 
-    // RGB/Depth republish for init_tracker, composite_view, etc.
-    rgb_pub_ = it.advertise("/camera/color/image_raw", pub_queue_size);
-    depth_pub_ = it.advertise("/camera/aligned_depth_to_color/image_raw", pub_queue_size);
-    camera_info_pub_ = this->create_publisher<sensor_msgs::msg::CameraInfo>(
-      "/camera/aligned_depth_to_color/camera_info",
-      rclcpp::QoS(1).transient_local());
+    // NOTE: RGB/Depth トピックは realsense2_camera が直接配信するため再配信不要
 
     // Result publishers
     tracking_img_pub_ = it.advertise("/trackdlo/results_img", pub_queue_size);
@@ -274,33 +268,49 @@ public:
       std::chrono::seconds(1),
       std::bind(&TrackDLONode::publish_status, this));
 
-    // Auto-start camera (segmentation runs immediately, tracking waits for /trackdlo/start)
-    if (start_camera()) {
-      running_.store(true);
-      camera_thread_ = std::thread(&TrackDLONode::camera_loop, this);
-      RCLCPP_INFO(this->get_logger(),
-        "Camera started. Segmentation active. Call /trackdlo/start to begin tracking.");
-    } else {
-      RCLCPP_ERROR(this->get_logger(), "Failed to start camera on init");
-      std::lock_guard<std::mutex> lock(status_mutex_);
-      state_.store(State::ERROR);
-      status_message_ = "Camera start failed";
-    }
+    // カメラ内部パラメータを1回だけ受け取る。
+    // realsense2_camera は camera_info を RELIABLE で配信するためデフォルト QoS で受け取れる。
+    camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+      camera_info_topic_,
+      rclcpp::QoS(1),
+      std::bind(&TrackDLONode::on_camera_info, this, std::placeholders::_1));
+
+    // RGB + Depth を時刻で同期して受け取る。
+    // realsense2_camera は sensor_data QoS (BEST_EFFORT) で配信するため合わせる。
+    rgb_sub_.subscribe(shared_from_this(), rgb_topic_, rmw_qos_profile_sensor_data);
+    depth_sub_.subscribe(shared_from_this(), depth_topic_, rmw_qos_profile_sensor_data);
+    // ApproximateTime: queue_size=10、最大時刻差はポリシー内部の適応アルゴリズムで決まる
+    sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(
+      SyncPolicy(10), rgb_sub_, depth_sub_);
+    sync_->registerCallback(
+      std::bind(
+        &TrackDLONode::on_sync_frames, this,
+        std::placeholders::_1, std::placeholders::_2));
+
+    RCLCPP_INFO(this->get_logger(),
+      "Subscribing to %s and %s", rgb_topic_.c_str(), depth_topic_.c_str());
+    RCLCPP_INFO(this->get_logger(),
+      "Waiting for camera_info on %s ...", camera_info_topic_.c_str());
+    RCLCPP_INFO(this->get_logger(),
+      "Segmentation active. Call /trackdlo/start to begin tracking.");
   }
 
 private:
-  // ---------- librealsense2 ----------
-  rs2::pipeline rs_pipe_;
-  rs2::align rs_align_{RS2_STREAM_COLOR};
-  std::thread camera_thread_;
-  std::atomic<bool> running_{false};
+  // ApproximateTime ポリシー: RGB と Depth の2トピックを時刻で同期する
+  using SyncPolicy = message_filters::sync_policies::ApproximateTime<
+    sensor_msgs::msg::Image, sensor_msgs::msg::Image>;
 
-  // ---------- Camera params ----------
-  int camera_width_;
-  int camera_height_;
-  int camera_fps_;
-  std::string camera_serial_no_;
+  // ---------- Camera topic names ----------
+  std::string rgb_topic_;
+  std::string depth_topic_;
+  std::string camera_info_topic_;
   std::string segmentation_mode_;
+
+  // ---------- Camera subscribers ----------
+  message_filters::Subscriber<sensor_msgs::msg::Image> rgb_sub_;
+  message_filters::Subscriber<sensor_msgs::msg::Image> depth_sub_;
+  std::shared_ptr<message_filters::Synchronizer<SyncPolicy>> sync_;
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
 
   // ---------- State management ----------
   enum class State { IDLE, INITIALIZING, TRACKING, ERROR };
@@ -326,11 +336,6 @@ private:
   image_transport::Publisher tracking_img_pub_;
   image_transport::Publisher seg_mask_pub_;
   image_transport::Publisher seg_overlay_pub_;
-
-  // RGB/Depth republish publishers
-  image_transport::Publisher rgb_pub_;
-  image_transport::Publisher depth_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_pub_;
 
   // ---------- Services ----------
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr start_srv_;
@@ -381,6 +386,10 @@ private:
 
   std::string result_frame_id_;
   bool use_external_mask_;
+
+  // ---------- FPS tracking (on_sync_frames 内で更新) ----------
+  int fps_frame_count_;
+  std::chrono::high_resolution_clock::time_point last_fps_time_;
 
   // ---------- Timing ----------
   double algo_total_;
@@ -449,188 +458,109 @@ private:
     }
   }
 
-  // ==================== Camera management ====================
+  // ==================== Camera info callback ====================
 
-  bool start_camera()
+  // realsense2_camera が配信する CameraInfo から射影行列を組み立てる。
+  // 1回受け取れば十分なので、受信後に購読を解除する。
+  void on_camera_info(const sensor_msgs::msg::CameraInfo::ConstSharedPtr & msg)
   {
-    try {
-      rs2::config cfg;
-      if (!camera_serial_no_.empty()) {
-        cfg.enable_device(camera_serial_no_);
-      }
-      cfg.enable_stream(
-        RS2_STREAM_COLOR, camera_width_, camera_height_, RS2_FORMAT_BGR8, camera_fps_);
-      cfg.enable_stream(
-        RS2_STREAM_DEPTH, camera_width_, camera_height_, RS2_FORMAT_Z16, camera_fps_);
+    // CameraInfo.k は行優先 3×3 内部パラメータ行列:
+    //   [fx, 0, cx,
+    //    0, fy, cy,
+    //    0,  0,  1]
+    proj_matrix_.setZero();
+    proj_matrix_(0, 0) = msg->k[0];  // fx
+    proj_matrix_(0, 2) = msg->k[2];  // cx
+    proj_matrix_(1, 1) = msg->k[4];  // fy
+    proj_matrix_(1, 2) = msg->k[5];  // cy
+    proj_matrix_(2, 2) = 1.0;
+    received_proj_matrix_ = true;
 
-      auto profile = rs_pipe_.start(cfg);
+    // 1回受け取ったら購読を解除してリソースを解放する
+    camera_info_sub_.reset();
 
-      // Extract intrinsics from color stream and build projection matrix
-      auto color_stream = profile.get_stream(RS2_STREAM_COLOR).as<rs2::video_stream_profile>();
-      auto intrinsics = color_stream.get_intrinsics();
+    RCLCPP_INFO(this->get_logger(),
+      "Camera intrinsics received: fx=%.1f fy=%.1f cx=%.1f cy=%.1f",
+      msg->k[0], msg->k[4], msg->k[2], msg->k[5]);
+  }
 
-      proj_matrix_.setZero();
-      proj_matrix_(0, 0) = intrinsics.fx;
-      proj_matrix_(0, 2) = intrinsics.ppx;
-      proj_matrix_(1, 1) = intrinsics.fy;
-      proj_matrix_(1, 2) = intrinsics.ppy;
-      proj_matrix_(2, 2) = 1.0;
-      received_proj_matrix_ = true;
+  // ==================== Synchronized RGB + Depth callback ====================
 
-      // Publish CameraInfo once
-      sensor_msgs::msg::CameraInfo cam_info_msg;
-      cam_info_msg.header.frame_id = result_frame_id_;
-      cam_info_msg.header.stamp = this->now();
-      cam_info_msg.width = static_cast<uint32_t>(intrinsics.width);
-      cam_info_msg.height = static_cast<uint32_t>(intrinsics.height);
-      cam_info_msg.distortion_model = "plumb_bob";
-      cam_info_msg.d.resize(5, 0.0);
-      for (int i = 0; i < 5; i++) {
-        cam_info_msg.d[i] = intrinsics.coeffs[i];
-      }
-      // K matrix (3x3 intrinsic)
-      cam_info_msg.k = {
-        intrinsics.fx, 0.0, intrinsics.ppx,
-        0.0, intrinsics.fy, intrinsics.ppy,
-        0.0, 0.0, 1.0};
-      // P matrix (3x4 projection)
-      cam_info_msg.p = {
-        intrinsics.fx, 0.0, intrinsics.ppx, 0.0,
-        0.0, intrinsics.fy, intrinsics.ppy, 0.0,
-        0.0, 0.0, 1.0, 0.0};
-      // R matrix (identity)
-      cam_info_msg.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-      camera_info_pub_->publish(cam_info_msg);
+  // message_filters::ApproximateTimeSynchronizer により時刻が揃った
+  // RGB と Depth を受け取る。camera_loop() の代替。
+  void on_sync_frames(
+    const sensor_msgs::msg::Image::ConstSharedPtr & rgb_msg,
+    const sensor_msgs::msg::Image::ConstSharedPtr & depth_msg)
+  {
+    // 射影行列が未取得なら処理しない（camera_info 待ち）
+    if (!received_proj_matrix_) {
+      return;
+    }
 
-      RCLCPP_INFO(
-        this->get_logger(),
-        "Camera started: %dx%d @ %d fps (serial: %s)",
-        camera_width_, camera_height_, camera_fps_,
-        camera_serial_no_.empty() ? "auto" : camera_serial_no_.c_str());
+    // realsense2_camera は RGB を rgb8 で配信する。
+    // toCvShare に "bgr8" を渡すと cv_bridge が RGB→BGR 変換を行う。
+    // （pipeline_manager は BGR を前提としている）
+    const Mat color = cv_bridge::toCvShare(rgb_msg, "bgr8")->image;
 
-      return true;
-    } catch (const rs2::error & e) {
-      RCLCPP_ERROR(
-        this->get_logger(),
-        "Failed to start camera: %s", e.what());
-      return false;
+    // Depth は 16UC1 (mm 単位) のまま受け取る。
+    // pipeline_manager 内部で /1000.0 してメートルに変換している。
+    const Mat depth = cv_bridge::toCvShare(depth_msg)->image;
+
+    const rclcpp::Time stamp = rgb_msg->header.stamp;
+    std_msgs::msg::Header header;
+    header.stamp = stamp;
+    header.frame_id = result_frame_id_;
+
+    // --- internal モードの HSV セグメンテーション ---
+    // 旧 camera_loop() の L575–607 相当をここに移植。
+    if (segmentation_mode_ == "internal") {
+      Mat hsv;
+      cv::cvtColor(color, hsv, cv::COLOR_BGR2HSV);
+      Mat mask;
+      cv::inRange(
+        hsv,
+        cv::Scalar(hsv_lower_[0], hsv_lower_[1], hsv_lower_[2]),
+        cv::Scalar(hsv_upper_[0], hsv_upper_[1], hsv_upper_[2]),
+        mask);
+
+      // モルフォロジー処理でノイズ除去
+      int morph_size = 3;
+      Mat element = cv::getStructuringElement(
+        cv::MORPH_ELLIPSE,
+        cv::Size(2 * morph_size + 1, 2 * morph_size + 1));
+      cv::morphologyEx(mask, mask, cv::MORPH_OPEN, element);
+      cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, element);
+
+      pipeline_manager_->set_external_mask(mask);
+
+      // マスク・オーバーレイを composite_view 向けに配信
+      seg_mask_pub_.publish(*cv_bridge::CvImage(header, "mono8", mask).toImageMsg());
+
+      Mat seg_overlay;
+      color.copyTo(seg_overlay);
+      Mat color_layer(seg_overlay.size(), CV_8UC3, cv::Scalar(0, 255, 0));
+      color_layer.copyTo(seg_overlay, mask);
+      cv::addWeighted(color, 0.6, seg_overlay, 0.4, 0, seg_overlay);
+      seg_overlay_pub_.publish(*cv_bridge::CvImage(header, "bgr8", seg_overlay).toImageMsg());
+    }
+
+    // トラッキング処理（シグネチャ変更なし）
+    process_frame(color, depth, stamp);
+
+    // FPS 計測（旧 camera_loop から移植）
+    fps_frame_count_++;
+    auto now = std::chrono::high_resolution_clock::now();
+    double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      now - last_fps_time_).count() / 1000.0;
+    if (elapsed >= 1.0) {
+      std::lock_guard<std::mutex> lock(status_mutex_);
+      current_fps_ = fps_frame_count_ / elapsed;
+      fps_frame_count_ = 0;
+      last_fps_time_ = now;
     }
   }
 
-  void stop_camera()
-  {
-    running_.store(false);
-    if (camera_thread_.joinable()) {
-      camera_thread_.join();
-    }
-    try {
-      rs_pipe_.stop();
-    } catch (...) {
-      // Ignore errors when stopping (may not be running)
-    }
-  }
-
-  void camera_loop()
-  {
-    auto last_fps_time = std::chrono::high_resolution_clock::now();
-    int fps_frame_count = 0;
-
-    while (running_.load()) {
-      try {
-        rs2::frameset frames = rs_pipe_.wait_for_frames(5000);
-        rs2::frameset aligned = rs_align_.process(frames);
-
-        auto color_frame = aligned.get_color_frame();
-        auto depth_frame = aligned.get_depth_frame();
-
-        if (!color_frame || !depth_frame) {
-          continue;
-        }
-
-        // Convert to cv::Mat
-        Mat color(
-          cv::Size(color_frame.get_width(), color_frame.get_height()),
-          CV_8UC3,
-          const_cast<void *>(color_frame.get_data()),
-          cv::Mat::AUTO_STEP);
-
-        Mat depth(
-          cv::Size(depth_frame.get_width(), depth_frame.get_height()),
-          CV_16UC1,
-          const_cast<void *>(depth_frame.get_data()),
-          cv::Mat::AUTO_STEP);
-
-        // Publish RGB and Depth for other nodes (init_tracker, composite_view)
-        auto stamp = this->now();
-        std_msgs::msg::Header header;
-        header.stamp = stamp;
-        header.frame_id = result_frame_id_;
-
-        rgb_pub_.publish(
-          cv_bridge::CvImage(header, "bgr8", color).toImageMsg());
-        depth_pub_.publish(
-          cv_bridge::CvImage(header, "16UC1", depth).toImageMsg());
-
-        // Internal HSV segmentation
-        if (segmentation_mode_ == "internal") {
-          Mat hsv;
-          cv::cvtColor(color, hsv, cv::COLOR_BGR2HSV);
-          Mat mask;
-          cv::inRange(
-            hsv,
-            cv::Scalar(hsv_lower_[0], hsv_lower_[1], hsv_lower_[2]),
-            cv::Scalar(hsv_upper_[0], hsv_upper_[1], hsv_upper_[2]),
-            mask);
-
-          // Morphological cleanup
-          int morph_size = 3;
-          Mat element = cv::getStructuringElement(
-            cv::MORPH_ELLIPSE,
-            cv::Size(2 * morph_size + 1, 2 * morph_size + 1));
-          cv::morphologyEx(mask, mask, cv::MORPH_OPEN, element);
-          cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, element);
-
-          pipeline_manager_->set_external_mask(mask);
-
-          // Publish mask for composite_view
-          seg_mask_pub_.publish(
-            *cv_bridge::CvImage(header, "mono8", mask).toImageMsg());
-
-          // Publish overlay
-          Mat seg_overlay;
-          color.copyTo(seg_overlay);
-          Mat color_layer(seg_overlay.size(), CV_8UC3, cv::Scalar(0, 255, 0));
-          color_layer.copyTo(seg_overlay, mask);
-          cv::addWeighted(color, 0.6, seg_overlay, 0.4, 0, seg_overlay);
-          seg_overlay_pub_.publish(
-            *cv_bridge::CvImage(header, "bgr8", seg_overlay).toImageMsg());
-        }
-
-        // Process the frame
-        process_frame(color, depth, stamp);
-
-        // FPS calculation
-        fps_frame_count++;
-        auto now = std::chrono::high_resolution_clock::now();
-        double elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-          now - last_fps_time).count() / 1000.0;
-        if (elapsed >= 1.0) {
-          std::lock_guard<std::mutex> lock(status_mutex_);
-          current_fps_ = fps_frame_count / elapsed;
-          fps_frame_count = 0;
-          last_fps_time = now;
-        }
-      } catch (const rs2::error & e) {
-        RCLCPP_ERROR(this->get_logger(), "RealSense error: %s", e.what());
-        {
-          std::lock_guard<std::mutex> lock(status_mutex_);
-          state_.store(State::ERROR);
-          status_message_ = std::string("Camera error: ") + e.what();
-        }
-        break;
-      }
-    }
-  }
+  // ==================== Tracking pipeline ====================
 
   void process_frame(
     const Mat & cur_image_orig, const Mat & cur_depth,
