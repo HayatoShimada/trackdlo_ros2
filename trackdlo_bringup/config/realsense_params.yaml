@@ -79,7 +79,7 @@ hsv_segmentation:
     rgb_topic: "/camera/color/image_raw"
     hsv_threshold_upper_limit: "180 255 80"
     hsv_threshold_lower_limit: "0 0 0"
-    enable_gui: true
+    enable_gui: false
 
 sam2_segmentation:
   ros__parameters:

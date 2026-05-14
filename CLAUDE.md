@@ -10,10 +10,12 @@ trackdlo_perception is a ROS2 (Humble/Jazzy) system for real-time tracking of De
 
 ### Native Build (ROS2 workspace)
 ```bash
-# Build all packages (order matters: bringup must be last)
-colcon build --packages-select trackdlo_msgs trackdlo_segmentation trackdlo_core trackdlo_utils trackdlo_bringup --cmake-args -DCMAKE_BUILD_TYPE=Release
+# Build all packages (realsense-ros first, then trackdlo)
+colcon build --packages-select realsense2_camera_msgs realsense2_camera realsense2_description \
+  trackdlo_msgs trackdlo_segmentation trackdlo_core trackdlo_utils trackdlo_bringup \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
 
-# Build single package
+# Build a single package
 colcon build --packages-select trackdlo_core --cmake-args -DCMAKE_BUILD_TYPE=Release
 
 # Source after build
@@ -63,26 +65,32 @@ flake8 trackdlo_core/trackdlo_core/ trackdlo_utils/trackdlo_utils/ trackdlo_segm
 ```
 
 ### Launch Commands
+Camera and tracking are launched separately:
+
 ```bash
-# Default (HSV segmentation)
-ros2 launch trackdlo_bringup trackdlo.launch.py
+# Terminal 1: start RealSense camera driver
+ros2 launch trackdlo_bringup camera.launch.py
 
-# HSV tuner GUI
-ros2 launch trackdlo_bringup trackdlo.launch.py segmentation:=hsv_tuner
-
-# Without RViz
+# Terminal 2: start trackdlo tracking
+ros2 launch trackdlo_bringup trackdlo.launch.py                            # default (HSV internal)
+ros2 launch trackdlo_bringup trackdlo.launch.py segmentation_mode:=sam2   # SAM2 click-to-prompt
+ros2 launch trackdlo_bringup trackdlo.launch.py segmentation_mode:=external  # external mask
 ros2 launch trackdlo_bringup trackdlo.launch.py rviz:=false
 ```
+
+Note: `hsv_tuner` GUI mode is available in Docker only (`./run.sh hsv_tuner`), not in native launch.
 
 ## Architecture
 
 ### Build Order & Dependencies
 ```
-trackdlo_msgs ─────────┐
-trackdlo_core ─────────┤ (these 3 are independent, can build in parallel)
-trackdlo_segmentation ─┤
-trackdlo_utils ────────┤
-                       └──→ trackdlo_bringup (exec_depends on core, segmentation, utils)
+realsense2_camera_msgs ──→ realsense2_camera
+                                  │
+trackdlo_msgs ─────────┐          │ (exec_depend)
+trackdlo_core ─────────┤          │
+trackdlo_segmentation ─┤          │
+trackdlo_utils ────────┤          │
+                       └──→ trackdlo_bringup
 ```
 
 ### Package Structure
@@ -90,10 +98,10 @@ trackdlo_utils ────────┤
 | Package | Language | Build | Role |
 |---------|----------|-------|------|
 | `trackdlo_core` | C++17 + Python | ament_cmake | Core CPD-LLE tracking algorithm + initialization |
-| `trackdlo_segmentation` | Python | ament_python | Pluggable segmentation interface (base class + HSV) |
+| `trackdlo_segmentation` | Python | ament_python | Pluggable segmentation interface (base class + HSV + SAM2) |
 | `trackdlo_utils` | Python | ament_python | Composite view, param tuner, test tools |
 | `trackdlo_bringup` | Launch/Config | ament_cmake | Launch files, YAML params, RViz config |
-| `trackdlo_msgs` | ROS IDL | ament_cmake | Custom messages (reserved for future use) |
+| `trackdlo_msgs` | ROS IDL | ament_cmake | Custom services: `SetPrompt` (SAM2 click-to-prompt) |
 
 ### Processing Pipeline
 1. **Initialization** (`trackdlo_core/trackdlo_core/initialize.py`): HSV threshold -> skeleton extraction -> spline fitting -> equally-spaced 3D nodes -> publishes once to `/trackdlo/init_nodes`
@@ -106,17 +114,26 @@ trackdlo_utils ────────┤
 - `trackdlo_core/trackdlo_core/initialize.py` — Initialization pipeline (InitTrackerNode)
 - `trackdlo_segmentation/trackdlo_segmentation/base.py` — SegmentationNodeBase (pluggable interface)
 - `trackdlo_segmentation/trackdlo_segmentation/hsv_node.py` — HSV segmentation with GUI tuner
+- `trackdlo_segmentation/trackdlo_segmentation/sam2_node.py` — SAM2 Image Predictor segmentation with mask propagation
 - `trackdlo_bringup/config/realsense_params.yaml` — Tracking parameters (CPD-LLE tuning, HSV thresholds, topic names)
 - `trackdlo_bringup/config/evaluation_params.yaml` — Evaluation/benchmarking parameters
 
-### Key ROS2 Topics
+### Key ROS2 Topics & Services
 - `/trackdlo/init_nodes` (PointCloud2) — Initial nodes, published once
 - `/trackdlo/results_pc` (PointCloud2) — Per-frame tracked node positions
 - `/trackdlo/segmentation_mask` (Image) — Segmentation mask (from HSV or external)
 - `/trackdlo/results_img` (Image) — Tracking result visualization
+- `/trackdlo/sam2/set_prompt` (SetPrompt srv) — SAM2 click prompt: send pixel (x, y) to start/reset tracking
 
 ### Segmentation Architecture
-All segmentation nodes inherit from `SegmentationNodeBase` and publish to `/trackdlo/segmentation_mask` (mono8). New backends (YOLO, DeepLab, etc.) can be added by subclassing `SegmentationNodeBase`.
+`segmentation_mode` launch arg controls which backend runs:
+- `internal` (default) — HSV thresholding, built into `trackdlo_node`
+- `external` — trackdlo_node expects mask from an external node on `/trackdlo/segmentation_mask`
+- `sam2` — launches `Sam2SegmentationNode`; click on Camera panel in composite_view to set prompt
+
+All Python segmentation nodes inherit from `SegmentationNodeBase` and publish to `/trackdlo/segmentation_mask` (mono8). New backends (YOLO, etc.) can be added by subclassing `SegmentationNodeBase`.
+
+SAM2 flow: first click → `set_prompt` service → initial prediction with point prompt → subsequent frames use previous mask logits for propagation.
 
 ### CI/CD
 - `.github/workflows/build.yml` — Build and test on push/PR for both Humble and Jazzy distros (CUDA disabled in CI: `-DUSE_CUDA=OFF`)

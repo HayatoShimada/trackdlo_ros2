@@ -18,8 +18,10 @@ def _launch_setup(context, *args, **kwargs):
     params_file = os.path.join(bringup_dir, 'config', 'realsense_params.yaml')
 
     rviz = LaunchConfiguration('rviz')
-    segmentation_mode = LaunchConfiguration('segmentation_mode').perform(context)
-    trackdlo_seg_mode = 'external' if segmentation_mode == 'sam2' else segmentation_mode
+
+    # trackdlo_node は常に external モードで動作する。
+    # マスクの生成は hsv_segmentation / sam2_segmentation ノードが担い、
+    # /trackdlo/segmentation_mask トピック経由で渡す。
 
     return [
         # --- Static TF: base_link -> camera_link ---
@@ -35,22 +37,33 @@ def _launch_setup(context, *args, **kwargs):
             ],
         ),
 
-        # --- TrackDLO C++ tracking node ---
+        # --- TrackDLO C++ tracking node (常に external モード) ---
         Node(
             package='trackdlo_core',
             executable='trackdlo',
             name='trackdlo',
             output='screen',
-            parameters=[params_file, {'segmentation_mode': trackdlo_seg_mode}],
+            parameters=[params_file, {'segmentation_mode': 'external'}],
         ),
 
-        # --- Python initialization node ---
+        # --- Python initialization node (external mask を使用) ---
         Node(
             package='trackdlo_core',
             executable='init_tracker',
             name='init_tracker',
             output='screen',
-            parameters=[params_file],
+            parameters=[params_file, {'use_external_mask': True}],
+        ),
+
+        # --- HSV Segmentation (segmentation_mode:=internal のときのみ起動) ---
+        # GUI は不要なので enable_gui=False で上書き
+        Node(
+            package='trackdlo_segmentation',
+            executable='hsv_segmentation',
+            name='hsv_segmentation',
+            output='screen',
+            parameters=[params_file, {'enable_gui': False}],
+            condition=LaunchConfigurationEquals('segmentation_mode', 'internal'),
         ),
 
         # --- Composite View (4-panel display) ---
@@ -70,7 +83,7 @@ def _launch_setup(context, *args, **kwargs):
             output='screen',
         ),
 
-        # --- SAM2 Segmentation (when segmentation_mode=sam2) ---
+        # --- SAM2 Segmentation (segmentation_mode:=sam2 のときのみ起動) ---
         Node(
             package='trackdlo_segmentation',
             executable='sam2_segmentation',
